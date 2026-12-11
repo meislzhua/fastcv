@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口的最小权限：事件监听（core:default）、原生文件对话框、在文件管理器中显示配置文件。热键、剪贴板、通知、文件读写都在 Rust 侧完成，不授予前端。",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open", "opener:allow-reveal-item-in-dir"]
+}

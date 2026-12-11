@@ -1,0 +1,53 @@
+[package]
+name = "fastcv"
+version = "0.1.0"
+description = "跨平台快速粘贴工具"
+edition = "2024"
+
+[lib]
+name = "fastcv_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 仅供测试：提供测试替身（集成测试通过自引用的 dev-dependency 启用）
+testing = ["dep:tempfile"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+# 通知插件只用于 Windows / Linux：macOS 上它把通知伪装成「终端」发出，改用系统 osascript
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri-plugin-notification = "2"
+
+[dependencies]
+arboard = "3.7.0"
+enigo = "0.6.1"
+env_logger = "0.11.13"
+log = "0.4.35"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+tempfile = { version = "3", optional = true }
+thiserror = "2.0.21"
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+tokio = { version = "1", features = ["test-util"] }
+# 钉住「粘贴键 = 固定虚拟键码」的测试要用到 enigo 依赖的同一个 CGKeyCode 类型
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-graphics = "0.25"
+
+# 自引用：让集成测试（tests/ 目录）也能用上 `testing` 特性里的测试替身
+fastcv = { path = ".", features = ["testing"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
