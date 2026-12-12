@@ -29,6 +29,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 从 tag 解析版本号（打包版本以 tag 为准）
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ "${GITHUB_REF_TYPE}" != "tag" || ! "${tag}" =~ ${pattern} ]]; then
+            echo "::error::打包版本取自 tag，需要在 vX.Y.Z 格式的 tag 上运行，当前为 ${GITHUB_REF_TYPE}：${tag}"
+            exit 1
+          fi
+          # 写成配置文件交给 tauri build --config，不走命令行内联 JSON（参数要经 npm 转发，避免各平台 shell 的引号转义问题）
+          echo "{\"version\":\"${tag#v}\"}" > "${RUNNER_TEMP}/fastcv-version.conf.json"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -74,3 +86,10 @@ jobs:
           releaseBody: '请在下方 Assets 中下载对应平台的安装包。'
           releaseDraft: false
           prerelease: false
+          # 版本以 tag 为准（v0.2.0 → 0.2.0），不取 tauri.conf.json 的 version：--config 覆盖后，
+          # 安装包内部的版本号和资产名里的 [version] 都与 tag 一致。
+          args: --config ${{ runner.temp }}/fastcv-version.conf.json
+          # 资产名统一为 fastcv_<版本>_<系统>-<架构>[.-setup].<扩展名>：版本 = tag 版本，系统与架构直接取 job 名（matrix.platform）。
+          # 不用 [arch]：tauri-action 的 [arch] 沿用各安装包自己的写法（amd64 / x86_64 / x64 / aarch64 混用），仍会混淆。
+          # 注意：@v0 的参数名是 assetNamePattern，升级到 @v1 后需改为 releaseAssetNamePattern。
+          assetNamePattern: '[name]_[version]_${{ matrix.platform }}[setup][ext]'

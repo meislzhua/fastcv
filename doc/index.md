@@ -10,7 +10,7 @@
 
 1. **上一个 item**：默认 `Ctrl+Shift+Alt+Z`（可设置）。
 2. **下一个 item**：默认 `Ctrl+Shift+Alt+X`（可设置）。
-3. 信息用 **JSON** 储存，**可以输入多个 JSON 文件**。
+3. 信息用 **JSON** 储存，**可以输入多个 JSON 文件**。[types.ts](../src/types.ts)
 4. **上一个信息 JSON**：默认 `Ctrl+Shift+Alt+Q`（可设置）。
 5. **下一个信息 JSON**：默认 `Ctrl+Shift+Alt+W`（可设置）。
 6. 需要一个 **UI 界面**配置以上全部内容，要求在 **macOS / Linux / Windows** 上均可打开。
