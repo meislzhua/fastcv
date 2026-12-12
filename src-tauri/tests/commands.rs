@@ -338,3 +338,36 @@ fn i10_hotkey_entry_shares_state() {
     assert_eq!(s["item_index"], 1);
     assert!(app.app.get_webview_window("main").is_some());
 }
+
+/// I-11 切换到「同一个热键对应另一条公共信息」的文件：经 IPC 切换后，热键回调粘贴的是新文件里的那一条
+/// （热键先注销、再按新动作登记，不是沿用旧文件的登记）。
+#[test]
+fn i11_shared_hotkey_after_file_switch() {
+    let harness = Arc::new(Harness::new());
+    let a = harness.write_file("a.json", FILE_A);
+    let b = harness.write_file(
+        "b.json",
+        r#"{"extra": {"3": {"text": "B-${item.a}", "hotkey": "ctrl+shift+alt+1"}}, "items": [{"a": "B1", "b": ""}]}"#,
+    );
+    let app = build(harness.clone(), true);
+    ok(
+        &app,
+        "add_files",
+        json!({ "paths": [
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned()
+        ] }),
+    );
+    let s = ok(&app, "navigate", json!({ "file_index": 1 }));
+    assert_eq!(s["registered_hotkeys"]["info:3"], "ctrl+shift+alt+1");
+    assert!(
+        s["registered_hotkeys"]["info:1"].is_null(),
+        "旧文件的登记已注销"
+    );
+    let core = app.app.state::<SharedCore>();
+    core.lock()
+        .on_hotkey(&fastcv_lib::hotkey::HotkeySpec::parse("ctrl+shift+alt+1").unwrap());
+    let q = harness.paste.0.lock().unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].text, "B-B1");
+}

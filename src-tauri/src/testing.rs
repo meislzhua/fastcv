@@ -42,11 +42,33 @@ impl EventSink for RecordingSink {
 }
 
 /// 记录登记 / 注销的热键；可选让登记失败。
-#[derive(Default)]
+///
+/// 与真实后端（`global-hotkey` 在 macOS / Windows / X11 上的实现）一致：**同一个热键登记两次会失败**，
+/// 所以被测代码必须先注销、再重新登记。记录放在 [`Harness`] 也持有的 `Arc` 里
+/// （后端以 trait 对象交给 `Core`，测试拿不到它的字段）。
+#[derive(Debug, Default)]
 pub struct FakeHotkeyBackend {
-    pub registered: Mutex<Vec<HotkeySpec>>,
-    pub calls: Mutex<Vec<String>>,
-    pub fail_register: bool,
+    /// 模拟的系统里当前登记着的热键。
+    registered: Arc<Mutex<Vec<HotkeySpec>>>,
+    /// 调用序列：`+热键` = 登记，`-热键` = 注销。
+    calls: Arc<Mutex<Vec<String>>>,
+    fail_register: bool,
+}
+
+impl FakeHotkeyBackend {
+    pub fn new(registered: Arc<Mutex<Vec<HotkeySpec>>>, calls: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            registered,
+            calls,
+            fail_register: false,
+        }
+    }
+
+    /// 让之后的所有登记都失败（模拟系统拒绝）。
+    pub fn failing(mut self) -> Self {
+        self.fail_register = true;
+        self
+    }
 }
 
 impl HotkeyBackend for FakeHotkeyBackend {
@@ -55,7 +77,11 @@ impl HotkeyBackend for FakeHotkeyBackend {
         if self.fail_register {
             return Err("系统拒绝".into());
         }
-        self.registered.lock().unwrap().push(*spec);
+        let mut registered = self.registered.lock().unwrap();
+        if registered.contains(spec) {
+            return Err("热键已登记".into());
+        }
+        registered.push(*spec);
         Ok(())
     }
 
@@ -212,6 +238,10 @@ pub struct Harness {
     pub config_path: PathBuf,
     pub sink: Arc<RecordingSink>,
     pub hotkeys: Arc<Mutex<Box<dyn HotkeyBackend>>>,
+    /// 模拟的系统里当前登记着的热键。`hotkeys` 是 trait 对象，测试经 [`Harness::system_hotkeys`] 读。
+    system_hotkeys: Arc<Mutex<Vec<HotkeySpec>>>,
+    /// 热键后端的调用序列：`+热键` = 登记，`-热键` = 注销。
+    hotkey_calls: Arc<Mutex<Vec<String>>>,
     pub paste: Arc<RecordingPasteQueue>,
     pub notify: Arc<RecordingNotifyQueue>,
     pub autostart: Arc<FakeAutostart>,
@@ -232,12 +262,17 @@ impl Harness {
     }
 
     pub fn with_permission(dir: tempfile::TempDir, config_dir: PathBuf, can_post: bool) -> Self {
+        let system_hotkeys: Arc<Mutex<Vec<HotkeySpec>>> = Arc::default();
+        let hotkey_calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let backend = FakeHotkeyBackend::new(system_hotkeys.clone(), hotkey_calls.clone());
         Self {
             config_path: config_dir.join("config.json"),
             dir,
             config_dir,
             sink: Arc::default(),
-            hotkeys: Arc::new(Mutex::new(Box::new(FakeHotkeyBackend::default()))),
+            hotkeys: Arc::new(Mutex::new(Box::new(backend))),
+            system_hotkeys,
+            hotkey_calls,
             paste: Arc::default(),
             notify: Arc::default(),
             autostart: Arc::default(),
@@ -247,10 +282,33 @@ impl Harness {
 
     /// 让之后的所有热键登记都失败（模拟系统拒绝）。
     pub fn set_fail_register(&self) {
-        *self.hotkeys.lock().unwrap() = Box::new(FakeHotkeyBackend {
-            fail_register: true,
-            ..Default::default()
-        });
+        let backend =
+            FakeHotkeyBackend::new(self.system_hotkeys.clone(), self.hotkey_calls.clone())
+                .failing();
+        *self.hotkeys.lock().unwrap() = Box::new(backend);
+    }
+
+    /// 热键后端的调用序列：`+热键` = 登记，`-热键` = 注销。
+    pub fn hotkey_calls(&self) -> Vec<String> {
+        self.hotkey_calls.lock().unwrap().clone()
+    }
+
+    /// 清空调用序列，便于只断言接下来发生的登记 / 注销。
+    pub fn clear_hotkey_calls(&self) {
+        self.hotkey_calls.lock().unwrap().clear();
+    }
+
+    /// 模拟的系统里当前登记着的热键（归一化展示，已排序）。
+    pub fn system_hotkeys(&self) -> Vec<String> {
+        let mut specs: Vec<String> = self
+            .system_hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.display())
+            .collect();
+        specs.sort();
+        specs
     }
 
     pub fn parts(&self) -> crate::state::CoreParts {

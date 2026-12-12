@@ -382,7 +382,8 @@ impl Core {
         snapshot
     }
 
-    /// 差量登记热键（doc/03 §1）。
+    /// 差量登记热键（doc/03 §1）。**先把要注销的全部注销，再登记要登记的**：换了动作的热键
+    /// （如切换文件后同一个热键给了另一条公共信息）此时已经从系统注销，重新登记才不会被系统拒绝。
     fn sync_hotkeys(&mut self) {
         let nav_owned: Vec<(NavAction, String)> = NavAction::ALL
             .iter()
@@ -1546,5 +1547,185 @@ mod tests {
         press(&mut core, "ctrl+shift+alt+1");
         assert!(h.paste.0.lock().unwrap().is_empty(), "空文件不粘贴");
         assert_eq!(core.snapshot().item_index, 0);
+    }
+
+    /// 把热键后端的调用序列拆成（注销，登记）两段：登记必须全部排在注销之后
+    /// （系统不允许重复登记同一个热键）。每段内部按字母序排好再比较，不依赖热键位序。
+    fn call_phases(calls: &[String]) -> (Vec<&str>, Vec<&str>) {
+        let split = calls
+            .iter()
+            .position(|c| c.starts_with('+'))
+            .unwrap_or(calls.len());
+        let (unregister, register) = calls.split_at(split);
+        assert!(
+            register.iter().all(|c| c.starts_with('+')),
+            "注销必须全部排在登记之前：{calls:?}"
+        );
+        let mut unregister: Vec<&str> = unregister.iter().map(String::as_str).collect();
+        let mut register: Vec<&str> = register.iter().map(String::as_str).collect();
+        unregister.sort_unstable();
+        register.sort_unstable();
+        (unregister, register)
+    }
+
+    /// A-18 两个文件把同一个热键给了不同编号的公共信息：切换文件时，换了归属的热键**先注销、再按新文件的
+    /// 动作重新登记**（登记全部排在注销之后），按下时粘贴的是当前文件里用它的那一条；归属没变的热键保持登记、
+    /// 不惊动系统。不切换文件、只改当前文件里的热键归属（源码编辑）同样如此。
+    #[test]
+    fn a18_shared_hotkey_follows_file() {
+        let h = Harness::new();
+        let a = h.write_file(
+            "a.json",
+            r#"{"extra": {
+                "1": {"text": "A-1", "hotkey": "ctrl+shift+alt+1"},
+                "2": {"text": "A-2", "hotkey": "ctrl+shift+alt+2"},
+                "3": {"text": "A-3", "hotkey": "ctrl+shift+alt+3"}
+            }, "items": [{"a": "A1", "b": ""}]}"#,
+        );
+        // b.json：1 号沿用同一个热键；2 号的热键换给 5 号；3 号的热键不再使用；多了一条 6 号
+        let b = h.write_file(
+            "b.json",
+            r#"{"extra": {
+                "1": {"text": "B-1", "hotkey": "ctrl+shift+alt+1"},
+                "5": {"text": "B-5", "hotkey": "ctrl+shift+alt+2"},
+                "6": {"text": "B-6", "hotkey": "ctrl+shift+alt+7"}
+            }, "items": [{"a": "B1", "b": ""}]}"#,
+        );
+        let mut core = h.core();
+        core.add_files(vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let texts = |h: &Harness| -> Vec<String> {
+            h.paste
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.text.clone())
+                .collect()
+        };
+        press(&mut core, "ctrl+shift+alt+2");
+        assert_eq!(texts(&h), ["A-2"]);
+
+        // 切到 b.json：换了归属的 2 号、不再使用的 3 号先注销，再登记新文件要用的
+        h.clear_hotkey_calls();
+        press(&mut core, "ctrl+shift+alt+w");
+        let s = core.snapshot();
+        assert_eq!(s.file_index, 1);
+        assert!(s.hotkey_errors.is_empty(), "两个文件各自内部不重复");
+        assert_eq!(
+            call_phases(&h.hotkey_calls()),
+            (
+                vec!["-ctrl+shift+alt+2", "-ctrl+shift+alt+3"],
+                vec!["+ctrl+shift+alt+2", "+ctrl+shift+alt+7"],
+            ),
+            "1 号热键归属没变，保持登记"
+        );
+        assert_eq!(s.registered_hotkeys.len(), 7, "4 个导航 + 3 条公共信息");
+        assert_eq!(s.registered_hotkeys["info:5"], "ctrl+shift+alt+2");
+        assert_eq!(s.registered_hotkeys["info:6"], "ctrl+shift+alt+7");
+        let registered: Vec<Option<&str>> =
+            s.infos.iter().map(|i| i.registered.as_deref()).collect();
+        assert_eq!(
+            registered,
+            vec![
+                Some("ctrl+shift+alt+1"),
+                Some("ctrl+shift+alt+2"),
+                Some("ctrl+shift+alt+7")
+            ]
+        );
+        h.paste.0.lock().unwrap().clear();
+        for key in ["1", "2", "7", "3"] {
+            press(&mut core, &format!("ctrl+shift+alt+{key}"));
+        }
+        assert_eq!(
+            texts(&h),
+            ["B-1", "B-5", "B-6"],
+            "按下的是 b.json 里用这些热键的条目；3 号热键已注销"
+        );
+
+        // 不切换文件，只把当前文件里的热键换给另一条（源码编辑）：同样先注销、再按新归属登记
+        h.clear_hotkey_calls();
+        let b_str = core.config().files[1].to_string_lossy().into_owned();
+        core.save_file_content(
+            b_str,
+            r#"{"extra": {"9": {"text": "B-9", "hotkey": "ctrl+shift+alt+1"}}, "items": [{"a": "B1", "b": ""}]}"#.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            call_phases(&h.hotkey_calls()),
+            (
+                vec![
+                    "-ctrl+shift+alt+1",
+                    "-ctrl+shift+alt+2",
+                    "-ctrl+shift+alt+7"
+                ],
+                vec!["+ctrl+shift+alt+1"],
+            )
+        );
+        h.paste.0.lock().unwrap().clear();
+        press(&mut core, "ctrl+shift+alt+1");
+        assert_eq!(texts(&h), ["B-9"]);
+
+        // 切回 a.json：热键按 a.json 重新归属
+        press(&mut core, "ctrl+shift+alt+q");
+        assert_eq!(core.snapshot().file_index, 0);
+        h.paste.0.lock().unwrap().clear();
+        press(&mut core, "ctrl+shift+alt+1");
+        press(&mut core, "ctrl+shift+alt+2");
+        press(&mut core, "ctrl+shift+alt+3");
+        assert_eq!(texts(&h), ["A-1", "A-2", "A-3"]);
+        // 状态里的登记表与「系统」里实际登记的热键始终一致
+        let mut mine: Vec<String> = core
+            .registered_hotkeys()
+            .keys()
+            .map(|s| s.display())
+            .collect();
+        mine.sort();
+        assert_eq!(mine, h.system_hotkeys());
+        // 页面上切换文件走的是同一条路径
+        core.navigate(None, Some(1)).unwrap();
+        h.paste.0.lock().unwrap().clear();
+        press(&mut core, "ctrl+shift+alt+1");
+        assert_eq!(texts(&h), ["B-9"]);
+    }
+
+    /// A-19 两个导航动作互换热键：先把「下一个 item」设成与「上一个 item」相同（登记时被占、报重复），
+    /// 再把「上一个 item」改到别的键——原来的热键要先注销、再按新动作登记，按下时触发的是**现在**拥有它的动作。
+    #[test]
+    fn a19_nav_hotkey_rebinds_after_swap() {
+        let (h, mut core) = setup();
+        let patch = |id: &str, hotkey: &str| ConfigPatch {
+            hotkeys: Some([(id.to_string(), hotkey.to_string())].into_iter().collect()),
+            ..Default::default()
+        };
+        let s = core
+            .set_config(patch("next_item", "ctrl+shift+alt+z"))
+            .unwrap();
+        assert!(
+            s.hotkey_errors["next_item"].contains("上一个 item"),
+            "同一个热键只能属于一个动作"
+        );
+        assert!(!s.registered_hotkeys.contains_key("next_item"));
+        h.clear_hotkey_calls();
+        // 「上一个 item」让出这个热键：它归「下一个 item」
+        let s = core.set_config(patch("prev_item", "ctrl+alt+p")).unwrap();
+        assert!(s.hotkey_errors.is_empty(), "{:?}", s.hotkey_errors);
+        assert_eq!(s.registered_hotkeys["next_item"], "ctrl+shift+alt+z");
+        assert_eq!(s.registered_hotkeys["prev_item"], "ctrl+alt+p");
+        assert_eq!(
+            call_phases(&h.hotkey_calls()),
+            (
+                vec!["-ctrl+shift+alt+z"],
+                vec!["+ctrl+alt+p", "+ctrl+shift+alt+z"],
+            ),
+            "换了动作的热键先注销、再重新登记"
+        );
+        press(&mut core, "ctrl+shift+alt+z");
+        assert_eq!(core.snapshot().item_index, 1, "现在是「下一个 item」");
+        press(&mut core, "ctrl+alt+p");
+        assert_eq!(core.snapshot().item_index, 0, "现在是「上一个 item」");
     }
 }

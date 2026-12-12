@@ -253,24 +253,43 @@ pub fn build_desired<'a>(
 }
 
 /// 一次差量登记计划。
+///
+/// 执行时必须**先完成全部 `unregister`，再开始 `register`**：换了动作的热键同时出现在两边，
+/// 注销之后才轮到它重新登记；系统不接受重复登记同一个热键。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub register: Vec<(HotkeySpec, Action)>,
     pub unregister: Vec<HotkeySpec>,
 }
 
-/// 比较期望集合与已登记表：只登记新增的、只注销消失的。
+/// 比较期望集合与已登记表。登记表记录的是「热键 → 动作」，所以**热键和动作都要比**：
+///
+/// - 热键与动作都没变：保持登记，不产生任何操作；
+/// - 新出现的热键：登记；
+/// - 不再使用（不在期望集合里）的热键：注销；
+/// - **热键相同、动作变了**：先注销，再按新动作重新登记。切换文件后同一个热键给了另一条公共信息、
+///   两个导航动作互换热键都是这种情况——只比较热键的话，它会继续指向旧文件 / 旧动作。
 pub fn plan(desired: &[(HotkeySpec, Action)], registered: &HashMap<HotkeySpec, Action>) -> Plan {
-    let mut register: Vec<(HotkeySpec, Action)> = desired
-        .iter()
-        .filter(|(spec, _)| !registered.contains_key(spec))
-        .cloned()
-        .collect();
-    let mut unregister: Vec<HotkeySpec> = registered
-        .keys()
-        .filter(|spec| !desired.iter().any(|(s, _)| s == *spec))
-        .copied()
-        .collect();
+    let mut register: Vec<(HotkeySpec, Action)> = Vec::new();
+    let mut unregister: Vec<HotkeySpec> = Vec::new();
+    for (spec, action) in desired {
+        match registered.get(spec) {
+            // 没变：保持登记
+            Some(old) if old == action => continue,
+            // 换了动作：先注销
+            Some(_) => unregister.push(*spec),
+            None => {}
+        }
+        // 新增的热键，或注销之后按新动作重新登记
+        register.push((*spec, action.clone()));
+    }
+    // 不再使用的热键
+    unregister.extend(
+        registered
+            .keys()
+            .filter(|spec| !desired.iter().any(|(s, _)| s == *spec))
+            .copied(),
+    );
     register.sort_by_key(|a| a.0.sort_key());
     unregister.sort_by_key(HotkeySpec::sort_key);
     Plan {
@@ -489,5 +508,50 @@ mod tests {
         );
         assert!(errors.is_empty());
         assert_eq!(desired.len(), 14);
+    }
+
+    /// K-4 热键换了对动作：切换文件后同一个热键给了另一条公共信息、两个导航动作互换热键。
+    /// 这类热键**先注销、再按新动作重新登记**（不能沿用旧登记，否则仍指向旧的动作）；
+    /// 热键与动作都没变的保持登记。
+    #[test]
+    fn k4_plan_rebinds_when_action_changes() {
+        let a = spec("ctrl+shift+alt+a");
+        let b = spec("ctrl+shift+alt+b");
+        let c = spec("ctrl+shift+alt+c");
+        let info = |k: &str| Action::Info(k.to_string());
+        // 文件 1：a → 信息 1，b → 信息 2
+        let file1: HashMap<HotkeySpec, Action> =
+            [(a, info("1")), (b, info("2"))].into_iter().collect();
+        // 两个文件把同一个热键给了同一条公共信息：保持登记
+        assert_eq!(
+            plan(&[(b, info("2")), (a, info("1"))], &file1),
+            Plan::default()
+        );
+        // 文件 2：a 换成信息 5，b 不再使用，c 是新增
+        let p = plan(&[(a, info("5")), (c, info("6"))], &file1);
+        assert_eq!(p.unregister, vec![a, b], "换了动作的 a 也要先注销");
+        assert_eq!(p.register, vec![(a, info("5")), (c, info("6"))]);
+        // 两个导航动作互换热键：两个都先注销、再登记
+        let swapped: HashMap<HotkeySpec, Action> = [
+            (a, Action::Nav(NavAction::NextItem)),
+            (b, Action::Nav(NavAction::PrevItem)),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &[
+                (a, Action::Nav(NavAction::PrevItem)),
+                (b, Action::Nav(NavAction::NextItem)),
+            ],
+            &swapped,
+        );
+        assert_eq!(p.unregister, vec![a, b]);
+        assert_eq!(
+            p.register,
+            vec![
+                (a, Action::Nav(NavAction::PrevItem)),
+                (b, Action::Nav(NavAction::NextItem)),
+            ]
+        );
     }
 }
